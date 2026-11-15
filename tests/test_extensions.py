@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "kodelet-sdk==0.7.0",
+#   "kodelet-sdk==0.8.0",
 #   "jsonschema>=4,<5",
 #   "filetype",
 #   "google-genai",
@@ -344,7 +344,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
     def test_sdk_distribution_and_transport_support(self) -> None:
         package = distribution("kodelet-sdk")
         direct_url = package.read_text("direct_url.json")
-        self.assertEqual(package.version, "0.7.0")
+        self.assertEqual(package.version, "0.8.0")
         if os.environ.get("KODELET_TEST_LOCAL_SDK") == "1":
             self.assertIsNotNone(direct_url)
             self.assertTrue(json.loads(direct_url)["dir_info"]["editable"])
@@ -487,7 +487,11 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
                         BONEYARD_EXTENSIONS if name in {"browser-use", "goal", "todo"} else EXTENSIONS
                     )
                     script = extension_root / name / f"kodelet-extension-{name}"
-                    self.assertIn("kodelet-sdk>=0.7.0,<0.8", script.read_text())
+                    sdk_requirement = (
+                        "kodelet-sdk>=0.7.0,<0.8" if extension_root == BONEYARD_EXTENSIONS
+                        else "kodelet-sdk>=0.8.0,<0.9"
+                    )
+                    self.assertIn(sdk_requirement, script.read_text())
                     payload = json.dumps(
                         {
                             "jsonrpc": "2.0",
