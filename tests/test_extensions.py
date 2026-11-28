@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "kodelet-sdk==0.8.0",
+#   "kodelet-sdk==0.8.1",
 #   "jsonschema>=4,<5",
 #   "filetype",
 #   "google-genai",
@@ -29,6 +29,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from importlib.metadata import distribution
 from pathlib import Path
 from typing import Any
@@ -78,7 +79,8 @@ class ACPProcess:
     """Provider-free line transport; Client, Session, RPC, and progress are real SDK code."""
 
     def __init__(self) -> None:
-        self.stdout = asyncio.StreamReader()
+        # Match the SDK transport: a whole transcript arrives as one JSON-RPC line.
+        self.stdout = asyncio.StreamReader(limit=ACP_MESSAGE_LIMIT)
         self.stderr = asyncio.StreamReader()
         self.stdin = self
         self.requests: list[dict[str, Any]] = []
@@ -99,6 +101,10 @@ class ACPProcess:
         self.stop_reason = "end_turn"
         self.extension_version = 1
         self.hierarchy_version = 1
+        self.conversation_results: dict[str, Any] = {}
+        self.conversation_error: dict[str, Any] | None = None
+        self.allow_conversation = asyncio.Event()
+        self.allow_conversation.set()
         self.events = [
             tool_call("a", "grep_tool", {"pattern": "parser", "path": "."}),
             tool_result("a", "grep_tool", text="src/handler.go:20: parser"),
@@ -153,6 +159,7 @@ class ACPProcess:
             result = {"protocolVersion": 1, "_meta": {
                 "sessionExtensions": {"version": self.extension_version},
                 "conversationHierarchy": {"version": self.hierarchy_version},
+                "conversations": {"version": 1},
             }}
         elif method == "session/new":
             self.loading.set()
@@ -171,6 +178,13 @@ class ACPProcess:
             await self.allow_result.wait()
             error = self.prompt_error
             result = {"stopReason": self.stop_reason}
+        elif method in self.conversation_results:
+            await self.allow_conversation.wait()
+            if self.conversation_error is not None:
+                self.send({"id": request["id"], "error": self.conversation_error})
+                return
+            handler = self.conversation_results[method]
+            result = handler(request["params"]) if callable(handler) else handler
         else:
             error = f"Unexpected ACP method: {method}"
             result = {}
@@ -344,7 +358,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
     def test_sdk_distribution_and_transport_support(self) -> None:
         package = distribution("kodelet-sdk")
         direct_url = package.read_text("direct_url.json")
-        self.assertEqual(package.version, "0.8.0")
+        self.assertEqual(package.version, "0.8.1")
         if os.environ.get("KODELET_TEST_LOCAL_SDK") == "1":
             self.assertIsNotNone(direct_url)
             self.assertTrue(json.loads(direct_url)["dir_info"]["editable"])
@@ -382,7 +396,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
                 })
             self.assertNotIn("error", found)
             self.assertIn("`saved`", found["content"])
-            search.assert_awaited_once_with("earlier work", None, 11, directory)
+            search.assert_awaited_once_with("earlier work", None, 11)
             self.assertNotIn("error", result)
             self.assertEqual(result["content"], read.return_value)
             export.assert_awaited_once()
@@ -489,7 +503,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
                     script = extension_root / name / f"kodelet-extension-{name}"
                     sdk_requirement = (
                         "kodelet-sdk>=0.7.0,<0.8" if extension_root == BONEYARD_EXTENSIONS
-                        else "kodelet-sdk>=0.8.0,<0.9"
+                        else "kodelet-sdk>=0.8.1,<0.9"
                     )
                     self.assertIn(sdk_requirement, script.read_text())
                     payload = json.dumps(
@@ -1388,6 +1402,9 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        # Transcript directories are created here so teardown can prove they are removed.
+        self.scratch = self.root / "scratch"
+        self.scratch.mkdir()
         self.ctx = ToolContext(
             {"extension": {"cwd": str(self.root), "runnerId": "read-runner"}},
             {"conversationId": "parent-conversation"},
@@ -1398,72 +1415,72 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
             tool_result("a", "file_read", text="1: Evidence"),
             message("  Reverted: conversation parent-conversation, transcript lines 1-3.  "),
         ]
+        self.markdown = "# Archived\noriginal change\n# Active\nreverted change\n"
+        self.configure_history: Callable[[ACPProcess], None] = lambda history: None
         self.launches: list[dict[str, Any]] = []
         self.session_options: list[dict[str, Any]] = []
-        self.exporters: list[asyncio.subprocess.Process] = []
-        self.transcripts: list[Path] = []
+        self.histories: list[ACPProcess] = []
         self.clients: list[Client] = []
         self.closed_clients: list[Client] = []
-        self.export_started = asyncio.Event()
-        self.allow_export_return = asyncio.Event()
-        self.allow_export_return.set()
-        self.export_program = "print('# Archived\\noriginal change\\n# Active\\nreverted change')"
         owner = self
 
         class RecordingClient(Client):
             def __init__(self, **kwargs: Any) -> None:
-                owner.client_kwargs = kwargs
+                self.kwargs = kwargs
                 owner.clients.append(self)
-                super().__init__(spawn=owner.spawn_agent, **kwargs)
+                super().__init__(spawn=owner.spawn, **kwargs)
 
             async def create_session(self, **kwargs: Any) -> Any:
                 owner.session_options.append(kwargs)
                 return await super().create_session(**kwargs)
 
             async def close(self) -> None:
-                owner.assertTrue(owner.transcripts[-1].exists())
+                if "runner" in self.kwargs:
+                    owner.assertTrue(owner.transcript().exists())
                 await super().close()
-                owner.assertTrue(owner.transcripts[-1].exists(), "cleanup must follow child close")
+                if "runner" in self.kwargs:
+                    owner.assertTrue(owner.transcript().exists(), "cleanup must follow child close")
                 owner.closed_clients.append(self)
 
-        self.real_spawn = asyncio.create_subprocess_exec
         self.updates = AsyncMock()
         for replacement in [
             patch.dict(CONVERSATION["run_read_agent"].__globals__, Client=RecordingClient),
-            patch("asyncio.create_subprocess_exec", side_effect=self.spawn_exporter),
+            patch.object(tempfile, "tempdir", str(self.scratch)),
             patch.object(self.ctx, "update", self.updates),
         ]:
             replacement.start()
             self.addCleanup(replacement.stop)
 
-    async def spawn_exporter(self, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
-        self.export_args, self.export_kwargs = args, kwargs
-        transcript = Path(kwargs["stdout"].name)
-        self.transcripts.append(transcript)
-        self.assertEqual(transcript.parent.stat().st_mode & 0o777, 0o700)
-        self.assertTrue(kwargs["stderr"].seekable(), "stderr must be a file, not a PIPE")
-        process = await self.real_spawn(sys.executable, "-c", self.export_program, **kwargs)
-        self.exporters.append(process)
-        self.export_started.set()
-        await self.allow_export_return.wait()
-        return process
-
-    def spawn_agent(self, command: str, args: Any, options: Any) -> ACPProcess:
+    def spawn(self, command: str, args: Any, options: Any) -> ACPProcess:
         self.launches.append({"command": command, "args": list(args), "options": options})
-        self.assertEqual(self.exporters[-1].returncode, 0, "export must finish before child starts")
-        return self.peer
+        if "--runner" in args:
+            self.assertTrue(self.histories, "the transcript must be exported before the child starts")
+            self.assertTrue(all(history.reaped.is_set() for history in self.histories),
+                            "export must finish before child starts")
+            return self.peer
+        history = ACPProcess()
+        history.conversation_results["_conversation/get"] = lambda params: {
+            "id": params["conversationId"], "title": "Saved", "markdown": self.markdown,
+        }
+        self.configure_history(history)
+        self.histories.append(history)
+        return history
+
+    def transcript(self) -> Path:
+        directories = list(self.scratch.iterdir())
+        self.assertEqual(len(directories), 1)
+        return directories[0] / "transcript.md"
 
     async def asyncTearDown(self) -> None:
         self.peer.kill()
         await self.peer.wait()
-        for process in self.exporters:
-            self.assertIsNotNone(process.returncode, "exporter must be reaped")
+        for history in self.histories:
+            self.assertTrue(history.reaped.is_set(), "the export's kodelet acp must be reaped")
         self.assertEqual(self.closed_clients, self.clients)
         for client in self.clients:
             self.assertFalse(client._sessions)
             self.assertFalse(client._rpcs)
-        for transcript in self.transcripts:
-            self.assertFalse(transcript.parent.exists(), "all temporary files must be removed")
+        self.assertFalse(list(self.scratch.iterdir()), "all temporary files must be removed")
 
     async def read(self, **kwargs: Any) -> dict[str, Any]:
         return await CONVERSATION["read_conversation"](CONVERSATION["ReadConversationInput"](**{
@@ -1496,14 +1513,13 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("openai", profile["options"])
         self.assertEqual(self.session_options[0]["profile"], profile["name"])
         self.assertEqual(self.session_options[0]["options"].to_wire(), {"codeMode": "off"})
-        self.assertIn(f"--profile={profile['name']}", self.launches[0]["args"])
-        self.assertIn("--code-mode=off", self.launches[0]["args"])
+        self.assertIn(f"--profile={profile['name']}", self.launches[-1]["args"])
+        self.assertIn("--code-mode=off", self.launches[-1]["args"])
 
     async def test_large_current_snapshot_stays_on_disk_with_profile_progress_and_callback(self) -> None:
-        self.export_program = (
-            "import sys; sys.stdout.buffer.write(b'# Archived\\n' + "
-            "b'untrusted archived tool output\\n' * 300_000 + b'x' * 5000 + "
-            "b'\\n# Active\\nreverted change\\n')"
+        self.markdown = (
+            "# Archived\n" + "untrusted archived tool output\n" * 300_000 + "x" * 5000
+            + "\n# Active\nreverted change\n"
         )
         self.peer.allow_result.clear()
         with patch.object(self.ctx, "profile", "parent-profile"), patch.dict(
@@ -1513,14 +1529,12 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(self.read(max_turns=7))
             try:
                 await asyncio.wait_for(self.peer.prompt_started.wait(), timeout=3)
-                transcript = self.transcripts[-1]
-                size = len(b'# Archived\n') + 300_000 * len(b'untrusted archived tool output\n')
-                tail = b'x' * 5000 + b'\n# Active\nreverted change\n'
-                self.assertEqual(transcript.stat().st_size, size + len(tail))
-                with transcript.open("rb") as stream:
-                    self.assertEqual(stream.read(11), b'# Archived\n')
-                    stream.seek(-len(tail), 2)
-                    self.assertEqual(stream.read(), tail, "long tool results must not be truncated")
+                transcript = self.transcript()
+                self.assertEqual(transcript.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(
+                    transcript.read_text(encoding="utf-8"), self.markdown,
+                    "long tool results must not be truncated",
+                )
                 prompt = next(row for row in self.peer.requests if row["method"] == "session/prompt")
                 text = prompt["params"]["prompt"][0]["text"]
                 self.assertLess(len(text), 1000, "transcript must never be embedded in the prompt")
@@ -1532,13 +1546,21 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("error", result)
         self.assertIn("conversation parent-conversation, transcript lines 1-3", result["content"])
         self.assertEqual(result["structuredContent"], result["content"])
-        self.assertEqual(self.client_kwargs, {"cwd": str(self.root), "runner": "read-runner"})
-        self.assertEqual(self.launches[0]["args"], [
+        self.assertEqual([client.kwargs for client in self.clients], [
+            {}, {"cwd": str(self.root), "runner": "read-runner"},
+        ])
+        export, agent = self.launches
+        self.assertEqual(export["args"], ["acp"], "the export must never select a runner")
+        self.assertEqual(agent["args"], [
             "acp", "--runner", "read-runner", "--code-mode=off", "--profile=read-conversation",
         ])
-        env = self.launches[0]["options"]["env"]
-        self.assertEqual(env["KODELET_SERVER"], "http://saved-history")
-        self.assertEqual(env["KODELET_AUTH_TOKEN"], "inherited-test-token")
+        for launch in self.launches:
+            env = launch["options"]["env"]
+            self.assertEqual(env["KODELET_SERVER"], "http://saved-history")
+            self.assertEqual(env["KODELET_AUTH_TOKEN"], "inherited-test-token")
+        self.assertEqual(self.histories[0].requests[-1]["params"], {
+            "conversationId": "parent-conversation", "format": "markdown",
+        })
         options = self.session_options[0]
         self.assertEqual(set(options), {"profile", "options", "extensions", "parent_conversation_id"})
         self.assertEqual(options["options"].to_wire(), {"codeMode": "off"})
@@ -1573,15 +1595,8 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("working", phases)
         self.assertIn("responding", phases)
 
-    async def test_export_argv_is_literal_and_defaults_are_advisory(self) -> None:
-        conversation_id = "--help;$(touch unsafe)"
-        self.assertNotIn("error", await self.read(conversation_id=conversation_id))
-        self.assertEqual(self.export_args, (
-            "kodelet", "conversation", "show", "--format", "markdown", "--", conversation_id,
-        ))
-        self.assertEqual(set(self.export_kwargs), {"cwd", "stdin", "stdout", "stderr"})
-        self.assertEqual(self.export_kwargs["cwd"], str(self.root))
-        self.assertEqual(self.export_kwargs["stdin"], asyncio.subprocess.DEVNULL)
+    async def test_turn_budget_defaults_are_advisory(self) -> None:
+        self.assertNotIn("error", await self.read())
         self.assertEqual(CONVERSATION["ReadConversationInput"](conversation_id="id", goal="g").max_turns, 12)
         self.assertNotIn("max_turns", self.session_options[0])
 
@@ -1591,29 +1606,17 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
         for field, expected in [("runner_id", "runner-backed"), ("conversation_id", "parent conversation")]:
             with patch.object(self.ctx, field, None):
                 self.assertIn(expected, (await self.read())["error"])
-        self.assertFalse(self.transcripts)
+        self.assertFalse(self.launches)
         self.assertFalse(self.clients)
 
-    async def test_export_failure_discards_partial_file_and_bounds_stderr(self) -> None:
-        self.export_program = (
-            "import sys; print('partial transcript'); "
-            "sys.stderr.write('ignored prefix' + 'x' * 100_000 + 'response exceeds 64 MiB'); "
-            "sys.exit(1)"
+    async def test_export_failure_never_starts_child(self) -> None:
+        self.configure_history = lambda history: setattr(
+            history, "conversation_error", {"code": -32002, "message": "conversation not found"},
         )
         result = await self.read()
-        self.assertIn("partial transcript discarded", result["error"])
-        self.assertIn("response exceeds 64 MiB", result["error"])
-        self.assertNotIn("ignored prefix", result["error"])
-        self.assertLess(len(result["error"]), CONVERSATION["ERROR_TAIL_BYTES"] + 200)
+        self.assertEqual(result["error"], "read_conversation failed: Conversation not found: parent-conversation")
         self.assertEqual(result["data"]["taskRun"]["status"], "failed")
-        self.assertFalse(self.clients)
-
-    async def test_empty_export_and_missing_cli_fail_without_child(self) -> None:
-        self.export_program = "pass"
-        self.assertIn("empty transcript", (await self.read())["error"])
-        with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError("missing kodelet")):
-            self.assertIn("missing kodelet", (await self.read())["error"])
-        self.assertFalse(self.clients)
+        self.assertFalse(self.peer.requests)
 
     async def test_child_failures_never_return_partial_success(self) -> None:
         for field, value, expected in [
@@ -1630,38 +1633,18 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Found src", result["content"])
                 self.assertEqual(result["data"]["taskRun"]["status"], "failed")
 
-    async def test_export_timeout_kills_and_reaps_without_child(self) -> None:
-        self.export_program = "import time; time.sleep(60)"
+    async def test_export_timeout_closes_and_reaps_without_child(self) -> None:
+        hold = asyncio.Event()
+        self.configure_history = lambda history: setattr(history, "allow_conversation", hold)
         with patch.dict(CONVERSATION["export_transcript"].__globals__, EXPORT_TIMEOUT_SECONDS=0.1):
             self.assertIn("timed out exporting", (await self.read())["error"])
-        self.assertEqual(self.exporters[0].returncode, -9)
-        self.assertFalse(self.clients)
+        self.assertFalse(self.peer.requests)
 
     async def test_child_timeout_cancels_session_and_cleans_transcript(self) -> None:
         self.peer.allow_result.clear()
         with patch.dict(CONVERSATION["run_read_agent"].__globals__, AGENT_TIMEOUT_SECONDS=0.1):
             self.assertIn("timed out", (await self.read())["error"])
         self.assertTrue(any(row["method"] == "session/cancel" for row in self.peer.requests))
-
-    async def test_export_startup_cancellation_owns_process_and_files_until_reaped(self) -> None:
-        self.export_program = "import time; time.sleep(60)"
-        self.allow_export_return.clear()
-        task = asyncio.create_task(self.read())
-        try:
-            await asyncio.wait_for(self.export_started.wait(), timeout=3)
-            for _ in range(3):
-                task.cancel()
-                await asyncio.sleep(0)
-                self.assertFalse(task.done())
-                self.assertTrue(self.transcripts[-1].exists())
-            self.allow_export_return.set()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(task), timeout=3)
-            self.assertEqual(self.exporters[0].returncode, -9)
-            self.assertFalse(self.clients)
-        finally:
-            self.allow_export_return.set()
-            await asyncio.gather(task, return_exceptions=True)
 
     async def test_repeated_child_cancellation_waits_for_close_before_removing_files(self) -> None:
         self.peer.ignore_terminate = True
@@ -1675,7 +1658,7 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.sleep(0)
                 self.assertFalse(task.done())
-                self.assertTrue(self.transcripts[-1].exists())
+                self.assertTrue(self.transcript().exists())
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(task), timeout=3)
             self.assertTrue(self.peer.killed.is_set())
@@ -1684,12 +1667,12 @@ class ReadConversationTests(unittest.IsolatedAsyncioTestCase):
             self.peer.kill()
             await asyncio.gather(task, return_exceptions=True)
 
-
 def search_hit(conversation_id: str, title: str = "", **fields: Any) -> dict[str, Any]:
+    """A search result as the SDK returns it."""
     return {
         "id": conversation_id, "title": title, "cwd": "/srv/project",
-        "created_at": "2026-09-29T18:00:00Z", "updated_at": "2026-09-29T18:23:12.476821083Z",
-        "message_count": 4, "match_count": 1, "matches": [], **fields,
+        "createdAt": "2026-09-29T18:00:00Z", "updatedAt": "2026-09-29T18:23:12.476821083Z",
+        "messageCount": 4, "matchCount": 1, "matches": [], **fields,
     }
 
 
@@ -1702,56 +1685,90 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
             {"extension": {"cwd": str(self.root), "runnerId": "search-runner"}},
             {"conversationId": "current"},
         )
-        self.response: dict[str, Any] = {"conversations": [], "total": 0}
-        self.program: str | None = None
-        self.spawned: list[asyncio.subprocess.Process] = []
-        self.started = asyncio.Event()
-        self.real_spawn = asyncio.create_subprocess_exec
-        replacement = patch("asyncio.create_subprocess_exec", side_effect=self.spawn)
+        self.response: dict[str, Any] = {"conversations": [], "total": 0, "searchPending": 0}
+        self.configure: Callable[[ACPProcess], None] = lambda process: None
+        self.spawn_error: Exception | None = None
+        self.launches: list[list[str]] = []
+        self.processes: list[ACPProcess] = []
+        self.clients: list[Client] = []
+        owner = self
+
+        class RecordingClient(Client):
+            def __init__(self, **kwargs: Any) -> None:
+                owner.clients.append(self)
+                super().__init__(spawn=owner.spawn, **kwargs)
+
+        replacement = patch.dict(CONVERSATION["run_search"].__globals__, Client=RecordingClient)
         replacement.start()
         self.addCleanup(replacement.stop)
 
-    async def spawn(self, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
-        self.args, self.kwargs = args, kwargs
-        program = self.program or f"import sys; sys.stdout.write({json.dumps(json.dumps(self.response))})"
-        process = await self.real_spawn(sys.executable, "-c", program, **kwargs)
-        self.spawned.append(process)
-        self.started.set()
+    def spawn(self, command: str, args: Any, options: Any) -> ACPProcess:
+        self.launches.append(list(args))
+        if self.spawn_error is not None:
+            raise self.spawn_error
+        process = ACPProcess()
+        process.conversation_results["_conversation/search"] = lambda params: self.response
+        self.configure(process)
+        self.processes.append(process)
         return process
 
+    def search_params(self) -> list[dict[str, Any]]:
+        return [
+            row["params"] for process in self.processes for row in process.requests
+            if row["method"] == "_conversation/search"
+        ]
+
     async def asyncTearDown(self) -> None:
-        for process in self.spawned:
-            self.assertIsNotNone(process.returncode, "search process must be reaped")
+        for process in self.processes:
+            self.assertTrue(process.reaped.is_set(), "kodelet acp must be reaped")
+        for client in self.clients:
+            self.assertFalse(client._rpcs)
 
     async def search(self, **kwargs: Any) -> dict[str, Any]:
         return await CONVERSATION["search_conversation"](CONVERSATION["SearchConversationInput"](**{
             "query": " fts5 index ", **kwargs,
         }), self.ctx)
 
-    async def test_argv_is_literal_and_current_conversation_is_excluded(self) -> None:
-        self.response = {"total": 5, "conversations": [
+    async def test_search_params_output_shape_and_current_conversation_is_excluded(self) -> None:
+        beta = search_hit("beta", "", matches=[
+            {"entryIndex": -1, "kind": "title", "snippet": "**fts5** **index** notes"},
+        ])
+        del beta["cwd"]  # The server omits an empty working directory.
+        self.response = {"total": 5, "searchPending": 0, "conversations": [
             search_hit("current", "This conversation"),
-            search_hit("alpha", "Search design", match_count=3, matches=[
-                {"entry_index": 2, "role": "user", "kind": "text", "snippet": "add an **fts5** **index**"},
-                {"entry_index": 5, "role": "assistant", "kind": "tool-use", "snippet": "bash command: rg **fts5**"},
+            search_hit("alpha", "Search design", matchCount=3, matches=[
+                {"entryIndex": 2, "role": "user", "kind": "text", "snippet": "add an **fts5** **index**"},
+                {"entryIndex": 5, "role": "assistant", "kind": "tool-use", "snippet": "bash command: rg **fts5**"},
             ]),
-            search_hit("beta", "", cwd="", matches=[
-                {"entry_index": -1, "kind": "title", "snippet": "**fts5** **index** notes"},
-            ]),
+            beta,
         ]}
         query = "--help;$(touch unsafe)"
         result = await self.search(query=f" {query} ", cwd=" /srv/project ", limit=2)
         self.assertNotIn("error", result)
+        # The structured output keeps the snake_case shape of `kodelet conversation search --json`.
         self.assertEqual(result["structuredContent"], {
             "query": query, "cwd": "/srv/project", "total": 4, "search_pending": 0,
-            "conversations": self.response["conversations"][1:],
+            "conversations": [
+                {
+                    "id": "alpha", "title": "Search design", "cwd": "/srv/project",
+                    "created_at": "2026-09-29T18:00:00Z", "updated_at": "2026-09-29T18:23:12.476821083Z",
+                    "message_count": 4, "match_count": 3, "matches": [
+                        {"entry_index": 2, "role": "user", "kind": "text", "snippet": "add an **fts5** **index**"},
+                        {"entry_index": 5, "role": "assistant", "kind": "tool-use",
+                         "snippet": "bash command: rg **fts5**"},
+                    ],
+                },
+                {
+                    "id": "beta", "title": "",
+                    "created_at": "2026-09-29T18:00:00Z", "updated_at": "2026-09-29T18:23:12.476821083Z",
+                    "message_count": 4, "match_count": 1, "matches": [
+                        {"entry_index": -1, "kind": "title", "snippet": "**fts5** **index** notes"},
+                    ],
+                },
+            ],
         })
-        self.assertEqual(self.args, (
-            "kodelet", "conversation", "search", "--json", "--limit", "3", "--matches", "3",
-            "--cwd", "/srv/project", "--", query,
-        ))
-        self.assertEqual(self.kwargs["cwd"], str(self.root))
-        self.assertEqual(self.kwargs["stdin"], asyncio.subprocess.DEVNULL)
+        self.assertEqual(self.launches, [["acp"]], "search must never select a runner")
+        self.assertEqual(self.search_params(), [{"query": query, "cwd": "/srv/project", "limit": 3, "matches": 3}])
         self.assertEqual(result["content"], "\n".join([
             (
                 f"Found 4 matching conversations in `/srv/project` for `{query}`; showing the 2 most relevant."
@@ -1769,10 +1786,10 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         ]))
 
     async def test_defaults_and_empty_results_suggest_broader_queries(self) -> None:
-        self.response = {"conversations": [search_hit("current")], "total": 1, "search_pending": 3}
+        self.response = {"conversations": [search_hit("current")], "total": 1, "searchPending": 3}
         result = await self.search()
         self.assertNotIn("error", result)
-        self.assertEqual(self.args[4:], ("--limit", "11", "--matches", "3", "--", "fts5 index"))
+        self.assertEqual(self.search_params(), [{"query": "fts5 index", "limit": 11, "matches": 3}])
         self.assertIn("No saved conversations match `fts5 index`.", result["content"])
         self.assertIn("try fewer or different words", result["content"])
         self.assertIn("Note: 3 conversations are still being indexed", result["content"])
@@ -1781,9 +1798,10 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
             "conversations": [],
         })
 
-    async def test_sdk_preserves_search_nulls_and_only_returns_visible_hits(self) -> None:
-        hit = search_hit("saved", title=None, cwd=None, matches=[{"snippet": "evidence", "role": None}])
-        self.response = {"total": 3, "conversations": [search_hit("current"), hit, search_hit("extra")]}
+    async def test_output_matches_schema_and_only_returns_visible_hits(self) -> None:
+        self.response = {"total": 3, "searchPending": 0, "conversations": [
+            search_hit("current"), search_hit("saved", "Saved"), search_hit("extra"),
+        ]}
         harness = await create_test_harness(CONVERSATION["ext"])
         manifest = harness.initialize({
             "capabilities": {"profiles": {"remote": True}},
@@ -1793,9 +1811,9 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
             "name": "search_conversation", "input": {"query": "evidence", "limit": 1},
             "context": {"conversationId": "current"},
         })
-        self.assertEqual(result["structuredContent"], {
-            "query": "evidence", "cwd": None, "total": 2, "search_pending": 0, "conversations": [hit],
-        })
+        structured = result["structuredContent"]
+        self.assertEqual([conversation["id"] for conversation in structured["conversations"]], ["saved"])
+        self.assertEqual(structured["total"], 2)
         self.assertNotIn("data", result)
         schema = next(tool["outputSchema"] for tool in manifest["tools"] if tool["name"] == "search_conversation")
         Draft202012Validator(schema).validate(result["structuredContent"])
@@ -1804,38 +1822,20 @@ class SearchConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("non-empty", (await self.search(query="   "))["error"])
         with self.assertRaises(ValueError):
             CONVERSATION["SearchConversationInput"](query="x", limit=CONVERSATION["MAX_LIMIT"] + 1)
-        self.assertFalse(self.spawned)
+        self.assertFalse(self.launches)
 
-    async def test_failures_are_errors_with_bounded_detail(self) -> None:
-        for program, expected in [
-            ("import sys; sys.stderr.write('ignored' + 'x' * 10_000 + 'HTTP 401'); sys.exit(1)", "HTTP 401"),
-            ("print('not json')", "invalid JSON"),
-            ("print('[]')", "unexpected response"),
-        ]:
-            with self.subTest(expected=expected):
-                self.program = program
-                result = await self.search()
-                self.assertIn(expected, result["error"])
-                self.assertNotIn("ignored", result["error"])
-                self.assertLess(len(result["error"]), CONVERSATION["ERROR_TAIL_CHARS"] + 200)
-        with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError("missing kodelet")):
-            self.assertIn("missing kodelet", (await self.search())["error"])
+    async def test_failures_are_errors(self) -> None:
+        self.configure = lambda process: setattr(
+            process, "conversation_error", {"code": -32603, "message": "HTTP 401: unauthorized"},
+        )
+        self.assertEqual((await self.search())["error"], "search_conversation failed: HTTP 401: unauthorized")
+        self.spawn_error = FileNotFoundError("missing kodelet")
+        self.assertEqual((await self.search())["error"], "search_conversation failed: missing kodelet")
 
-    async def test_timeout_and_cancellation_kill_and_reap(self) -> None:
-        self.program = "import time; time.sleep(60)"
+    async def test_timeout_is_an_error(self) -> None:
+        self.configure = lambda process: setattr(process, "allow_conversation", asyncio.Event())
         with patch.dict(CONVERSATION["run_search"].__globals__, SEARCH_TIMEOUT_SECONDS=0.1):
-            self.assertIn("timed out", (await self.search())["error"])
-        self.assertEqual(self.spawned[-1].returncode, -9)
-
-        self.started.clear()
-        task = asyncio.create_task(self.search())
-        await asyncio.wait_for(self.started.wait(), timeout=3)
-        for _ in range(3):
-            task.cancel()
-            await asyncio.sleep(0)
-        with self.assertRaises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=3)
-        self.assertEqual(self.spawned[-1].returncode, -9)
+            self.assertEqual((await self.search())["error"], "search_conversation timed out waiting for kodelet")
 
 
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):

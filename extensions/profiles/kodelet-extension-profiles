@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["kodelet-sdk>=0.8.0,<0.9"]
+# dependencies = ["kodelet-sdk>=0.8.1,<0.9"]
 # ///
 
 from kodelet_sdk import Extension

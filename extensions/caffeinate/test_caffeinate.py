@@ -1,4 +1,4 @@
-"""Run: uv run --with 'kodelet-sdk==0.8.0' -- python -m unittest discover -s extensions/caffeinate"""
+"""Run: uv run --with 'kodelet-sdk==0.8.1' -- python -m unittest discover -s extensions/caffeinate"""
 
 import asyncio
 import importlib.machinery

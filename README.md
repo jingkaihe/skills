@@ -43,7 +43,7 @@ Extensions run with `uv` (Python 3.11+). Some need extra setup:
 - `profiles`: uses subscriptions; run `kodelet codex login` and `kodelet anthropic login` against the daemon.
 - `rush`: set `FIREWORK_API_KEY` in the daemon's environment, then use `kodelet chat --profile rush` or `kodelet run --profile rush "query"`.
 - `web-search`: OpenAI via Codex by default (`kodelet codex login`); use the [extension-config skill](./skills/extension-config/SKILL.md) to switch providers or models.
-- `code-search`, `conversation`, `web-search`: `kodelet` on `PATH`, configured and authenticated against your daemon.
+- `code-search`, `conversation`, `web-search`: `kodelet` on `PATH`, configured and authenticated against your daemon. `conversation` needs Kodelet 0.8.37-beta or later.
 
 Looking for subagents? See [jingkaihe/kodelet-subagent](https://github.com/jingkaihe/kodelet-subagent).
 
