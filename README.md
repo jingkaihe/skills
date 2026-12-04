@@ -29,7 +29,6 @@ kodelet plugin add jingkaihe/skills      # current repo only
 |-----------|----------|-------------|
 | [caffeinate](./extensions/caffeinate) | Lifecycle hooks only | Automatically prevent macOS idle sleep during agent runs, with independent assertions for concurrent sessions |
 | [code-search](./extensions/code-search) | `code_search` | Find code by behaviour or concept |
-| [conversation](./extensions/conversation) | `search_conversation`, `read_conversation` | Find past conversations and extract what's relevant |
 | [last-word](./extensions/last-word) | `/last-word`, `ctrl+alt+w` | Save the last response to a Markdown file |
 | [look-at](./extensions/look-at) | `look_at` | Analyse PDFs, images, audio, and video |
 | [nano-banana](./extensions/nano-banana) | `nano_banana` | Generate images with Gemini |
@@ -43,13 +42,13 @@ Extensions run with `uv` (Python 3.11+). Some need extra setup:
 - `profiles`: uses subscriptions; run `kodelet codex login` and `kodelet anthropic login` against the daemon.
 - `rush`: set `FIREWORK_API_KEY` in the daemon's environment, then use `kodelet chat --profile rush` or `kodelet run --profile rush "query"`.
 - `web-search`: OpenAI via Codex by default (`kodelet codex login`); use the [extension-config skill](./skills/extension-config/SKILL.md) to switch providers or models.
-- `code-search`, `conversation`, `web-search`: `kodelet` on `PATH`, configured and authenticated against your daemon. `conversation` needs Kodelet 0.8.37-beta or later.
+- `code-search`, `web-search`: `kodelet` on `PATH`, configured and authenticated against your daemon.
 
-Looking for subagents? See [jingkaihe/kodelet-subagent](https://github.com/jingkaihe/kodelet-subagent).
+Looking for subagents? See [jingkaihe/kodelet-subagent](https://github.com/jingkaihe/kodelet-subagent). Looking for past conversations? Kodelet's built-in [memory extension](https://github.com/jingkaihe/kodelet/tree/main/extensions/memory) replaces the archived `conversation` extension.
 
 ### Search model profiles
 
-`code-search`, `conversation`, and `web-search` accept inline model profiles under `extensions.config`. See the [extension-config skill](./skills/extension-config/SKILL.md) for configuration locations, examples, supported settings, and how to apply changes.
+`code-search` and `web-search` accept inline model profiles under `extensions.config`. See the [extension-config skill](./skills/extension-config/SKILL.md) for configuration locations, examples, supported settings, and how to apply changes.
 
 ### Boneyard
 

@@ -43,8 +43,18 @@ from kodelet_sdk.agent.transport import ACP_MESSAGE_LIMIT
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSIONS = ROOT / "extensions"
 BONEYARD_EXTENSIONS = ROOT / "boneyard" / "extensions"
-SEARCH = runpy.run_path(str(EXTENSIONS / "code-search" / "kodelet-extension-code-search"))
-CONVERSATION = runpy.run_path(str(EXTENSIONS / "conversation" / "kodelet-extension-conversation"))
+ARCHIVED_EXTENSIONS = {"browser-use", "conversation", "goal", "todo"}
+# Archived before kodelet-sdk 0.8; later archives keep their SDK pin.
+SDK_07_EXTENSIONS = {"browser-use", "goal", "todo"}
+
+
+def extension_script(name: str) -> Path:
+    root = BONEYARD_EXTENSIONS if name in ARCHIVED_EXTENSIONS else EXTENSIONS
+    return root / name / f"kodelet-extension-{name}"
+
+
+SEARCH = runpy.run_path(str(extension_script("code-search")))
+CONVERSATION = runpy.run_path(str(extension_script("conversation")))
 WEB = runpy.run_path(str(EXTENSIONS / "web-search" / "kodelet-extension-web-search"))
 
 
@@ -408,7 +418,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_inline_search_profiles_replace_model_settings_and_preserve_restrictions(self) -> None:
         for name in ["code-search", "conversation"]:
-            module = runpy.run_path(str(EXTENSIONS / name / f"kodelet-extension-{name}"))
+            module = runpy.run_path(str(extension_script(name)))
             ext = module["ext"]
             params = {"capabilities": {"profiles": {"remote": True}}}
             baseline = ext.initialize(params)
@@ -448,7 +458,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_inline_search_profiles_reject_invalid_configuration(self) -> None:
         for name in ["code-search", "conversation"]:
-            module = runpy.run_path(str(EXTENSIONS / name / f"kodelet-extension-{name}"))
+            module = runpy.run_path(str(extension_script(name)))
             for profile in [
                 None, "named-profile", [], {},
                 {"provider": "anthropic"},
@@ -497,12 +507,9 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
             env = {"HOME": directory, "PATH": "", "KODELET_HOME": str(state)}
             for name, tools in expected.items():
                 with self.subTest(extension=name):
-                    extension_root = (
-                        BONEYARD_EXTENSIONS if name in {"browser-use", "goal", "todo"} else EXTENSIONS
-                    )
-                    script = extension_root / name / f"kodelet-extension-{name}"
+                    script = extension_script(name)
                     sdk_requirement = (
-                        "kodelet-sdk>=0.7.0,<0.8" if extension_root == BONEYARD_EXTENSIONS
+                        "kodelet-sdk>=0.7.0,<0.8" if name in SDK_07_EXTENSIONS
                         else "kodelet-sdk>=0.8.1,<0.9"
                     )
                     self.assertIn(sdk_requirement, script.read_text())
