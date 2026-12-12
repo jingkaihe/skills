@@ -269,7 +269,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
                 "hidden": False,
                 "options": {
                     "provider": "openai",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "max_tokens": 128000,
                     "reasoning_effort": "xhigh",
                     "allowed_reasoning_efforts": efforts,
