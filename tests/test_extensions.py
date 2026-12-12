@@ -272,7 +272,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
                     "model": "gpt-6.3-astra",
                     "max_tokens": 128000,
                     "reasoning_effort": "xhigh",
-                    "allowed_reasoning_efforts": efforts,
+                    "allowed_reasoning_efforts": [*efforts, "persistent"],
                     "weak_model": "gpt-5.6-luna",
                     "weak_model_max_tokens": 8192,
                     "tool_mode": "patch",
