@@ -300,7 +300,7 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
     def test_nano_banana_uses_image_model_default_and_override(self) -> None:
         module = runpy.run_path(str(EXTENSIONS / "nano-banana" / "kodelet-extension-nano-banana"))
         generate = module["generate_image"]
-        for model, expected in [(None, "gemini-3.1-flash-image"), (" custom-model ", "custom-model")]:
+        for model, expected in [(None, "gemini-nano-banana-3"), (" custom-model ", "custom-model")]:
             with self.subTest(model=model):
                 client = Mock()
                 output_path = Path("/runner/cache/generated.png")
@@ -349,6 +349,60 @@ class ExtensionSmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("attachments", failed)
         self.assertNotIn("data", failed)
         Draft202012Validator(schema).validate(failed["structuredContent"])
+
+    async def test_nano_banana_saves_returned_image_format(self) -> None:
+        module = runpy.run_path(str(EXTENSIONS / "nano-banana" / "kodelet-extension-nano-banana"))
+        save = module["save_generated_image"]
+        image = Mock(text=None, inline_data=Mock(data=b"\xff\xd8jpeg", mime_type="image/jpeg"))
+        refusal = Mock(text="Cannot draw that.", inline_data=None)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(save.__globals__, {"CACHE_DIR": Path(directory)}):
+                path = save(Mock(parts=[refusal, image]), "A drawing")
+                with self.assertRaisesRegex(RuntimeError, "no image. Cannot draw that."):
+                    save(Mock(parts=[refusal]), "A drawing")
+            self.assertEqual(path.suffix, ".jpg")
+            self.assertEqual(path.read_bytes(), b"\xff\xd8jpeg")
+        handler = module["nano_banana"]
+        with patch.dict(handler.__globals__, {"generate_image": lambda _input: Path("/runner/cache/generated.jpg")}):
+            harness = await create_test_harness(module["ext"])
+            result = await harness.execute_tool({"name": "nano_banana", "input": {"prompt": "A drawing"}})
+        self.assertEqual(result["attachments"][0]["mimeType"], "image/jpeg")
+
+    def test_look_at_routes_media_and_configures_model(self) -> None:
+        module = runpy.run_path(str(EXTENSIONS / "look-at" / "kodelet-extension-look-at"))
+        guess, inline = module["guess_mime_type"], module["is_inline_mime_type"]
+        for name, data, expected, is_inline in [
+            ("voice.ogg", b"OggS", "audio/ogg", True),
+            ("demo.mkv", b"\x1aE", "video/x-matroska", True),
+            ("demo.m4v", b"", "video/mp4", True),
+            ("spec.docx", b"PK", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", True),
+            ("clip.mov", b"", "video/mov", True),
+            ("icon.svg", b"<svg/>", "image/svg+xml", False),
+            ("notes", b"plain text", "text/plain", False),
+        ]:
+            with self.subTest(name=name):
+                mime = guess(Path(name), data)
+                self.assertEqual((mime, inline(mime)), (expected, is_inline))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (root / "data.bin").write_bytes(b"\x00\x01binary")
+            parts = module["build_parts"](root / "shot.png", "Read it", "Why", [root / "shot.png"])
+            self.assertEqual(
+                [part.text for part in parts if part.text],
+                ["File: shot.png", "Reference file: shot.png", "Context: Why\n\nObjective: Read it"],
+            )
+            with self.assertRaisesRegex(ValueError, "Unsupported binary file"):
+                module["build_parts"](root / "data.bin", "Read it", "Why", [])
+            client = Mock()
+            client.models.generate_content.return_value = Mock(text=" Findings ")
+            analyze = module["analyze_file"]
+            with patch.dict(analyze.__globals__, {"build_client": Mock(return_value=client)}):
+                self.assertEqual(analyze(root / "shot.png", "Read it", "Why", []), "Findings")
+        kwargs = client.models.generate_content.call_args.kwargs
+        self.assertEqual(kwargs["model"], "gemini-4-hydrogen")
+        self.assertEqual(kwargs["config"].thinking_config.thinking_level, "LOW")
+        self.assertEqual(kwargs["config"].system_instruction, module["SYSTEM_PROMPT"])
 
     async def test_look_at_returns_canonical_analysis(self) -> None:
         module = runpy.run_path(str(EXTENSIONS / "look-at" / "kodelet-extension-look-at"))

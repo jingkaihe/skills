@@ -4,13 +4,13 @@
 # dependencies = [
 #   "google-genai",
 #   "kodelet-sdk>=0.8.1,<0.9",
-#   "pillow",
 # ]
 # ///
 
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import os
 import re
 import uuid
@@ -24,10 +24,11 @@ from kodelet_sdk import BaseModel, Extension, Field, ToolContext, ToolExecutionR
 
 
 DESCRIPTION = (
-    "Generate an image from a prompt using Google Gemini Nano Banana and return it "
-    "as an image attachment."
+    "Generate an image from a text prompt with Gemini Nano Banana and return it as an image "
+    "attachment. Describe the subject, composition, style, and lighting, and put any text to "
+    "render in quotes."
 )
-DEFAULT_MODEL = "gemini-3.1-flash-image"
+DEFAULT_MODEL = "gemini-nano-banana-3"
 DEFAULT_LOCATION = os.environ.get("GOOGLE_CLOUD_LOCATION", "global")
 CACHE_DIR = Path.home() / ".cache" / "nano-banana"
 VALID_ASPECT_RATIOS = {
@@ -46,24 +47,25 @@ VALID_ASPECT_RATIOS = {
     "16:9",
     "21:9",
 }
-VALID_IMAGE_SIZES = {"512", "1K", "2K", "4K"}
+VALID_IMAGE_SIZES = {"1K", "2K", "4K", "8K"}
+IMAGE_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 
-ext = Extension(name="nano-banana", version="0.1.0")
+ext = Extension(name="nano-banana", version="0.2.0")
 
 
 class NanoBananaInput(BaseModel):
-    prompt: str = Field(min_length=1, description="Text prompt describing the image to generate.")
+    prompt: str = Field(min_length=1, description="Description of the image to generate.")
     aspect_ratio: str | None = Field(
         default=None,
-        description="Optional aspect ratio. One of 1:1, 1:4, 1:8, 2:3, 3:2, 3:4, 4:1, 4:3, 4:5, 5:4, 8:1, 9:16, 16:9, 21:9.",
+        description="One of 1:1, 1:4, 1:8, 2:3, 3:2, 3:4, 4:1, 4:3, 4:5, 5:4, 8:1, 9:16, 16:9, 21:9. Omit to let the model choose.",
     )
     image_size: str | None = Field(
         default=None,
-        description="Optional output size. One of 512, 1K, 2K, 4K.",
+        description="One of 1K (default), 2K, 4K, 8K.",
     )
     model: str | None = Field(
         default=None,
-        description="Optional Gemini image generation model. Defaults to gemini-3.1-flash-image.",
+        description="Gemini image model. Defaults to gemini-nano-banana-3.",
     )
 
 
@@ -93,16 +95,21 @@ def save_generated_image(response: Any, prompt: str) -> Path:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     prefix = slugify(prompt)
 
+    texts: list[str] = []
     for part in getattr(response, "parts", []) or []:
-        if getattr(part, "inline_data", None) is None:
+        blob = getattr(part, "inline_data", None)
+        if blob is None or not blob.data:
+            if isinstance(getattr(part, "text", None), str):
+                texts.append(part.text.strip())
             continue
-        image = part.as_image()
-        suffix = uuid.uuid4().hex[:8]
-        output_path = CACHE_DIR / f"{timestamp}-{prefix}-{suffix}.png"
-        image.save(output_path)
+        # Save the bytes as returned; newer models emit JPEG rather than PNG.
+        extension = IMAGE_EXTENSIONS.get(blob.mime_type or "", ".png")
+        output_path = CACHE_DIR / f"{timestamp}-{prefix}-{uuid.uuid4().hex[:8]}{extension}"
+        output_path.write_bytes(blob.data)
         return output_path
 
-    raise RuntimeError("The model response did not contain an image.")
+    detail = " ".join(text for text in texts if text)[:500]
+    raise RuntimeError(f"The model returned no image.{' ' + detail if detail else ''}")
 
 
 def generate_image(input: NanoBananaInput) -> Path:
@@ -147,7 +154,7 @@ def generate_image(input: NanoBananaInput) -> Path:
         "properties": {"success": {"type": "boolean"}, "error": {"type": "string"}},
         "required": ["success"],
     },
-    short="Generate an image from a prompt and return it as an image attachment.",
+    short="Generate an image from a text prompt.",
     timeout_in_sec=0,
 )
 async def nano_banana(input: NanoBananaInput, _ctx: ToolContext) -> ToolExecutionResult:
@@ -159,7 +166,7 @@ async def nano_banana(input: NanoBananaInput, _ctx: ToolContext) -> ToolExecutio
                 {
                     "type": "image",
                     "path": str(output_path),
-                    "mimeType": "image/png",
+                    "mimeType": mimetypes.guess_type(output_path.name)[0] or "image/png",
                     "alt": input.prompt.strip()[:1000],
                 }
             ],

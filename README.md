@@ -30,15 +30,15 @@ kodelet plugin add jingkaihe/skills      # current repo only
 | [caffeinate](./extensions/caffeinate) | Lifecycle hooks only | Automatically prevent macOS idle sleep during agent runs, with independent assertions for concurrent sessions |
 | [code-search](./extensions/code-search) | `code_search` | Find code by behaviour or concept |
 | [last-word](./extensions/last-word) | `/last-word`, `ctrl+alt+w` | Save the last response to a Markdown file |
-| [look-at](./extensions/look-at) | `look_at` | Analyse PDFs, images, audio, and video |
-| [nano-banana](./extensions/nano-banana) | `nano_banana` | Generate images with Gemini |
+| [look-at](./extensions/look-at) | `look_at` | Analyse images, PDFs, audio, video, and Office files with Gemini 4 Hydrogen |
+| [nano-banana](./extensions/nano-banana) | `nano_banana` | Generate images with Gemini Nano Banana 3 |
 | [profiles](./extensions/profiles) | `openai`, `anthropic` model profiles | OpenAI (`patch` tool mode) and Anthropic (`full` tool mode) profiles, without daemon profile configuration |
 | [rush](./extensions/rush) | `rush` model profile | GLM-5.3 via Fireworks Responses API |
 | [web-search](./extensions/web-search) | `web_search` | Web research with cited answers |
 
 Extensions run with `uv` (Python 3.11+). Some need extra setup:
 
-- `look-at`, `nano-banana`: Gemini credentials (`GEMINI_API_KEY`, or `GOOGLE_CLOUD_PROJECT` for Vertex AI).
+- `look-at`, `nano-banana`: Gemini credentials (`GEMINI_API_KEY`, or `GOOGLE_CLOUD_PROJECT` for Vertex AI). Nano Banana 3 has no free tier.
 - `profiles`: uses subscriptions; run `kodelet codex login` and `kodelet anthropic login` against the daemon.
 - `rush`: set `FIREWORK_API_KEY` in the daemon's environment, then use `kodelet chat --profile rush` or `kodelet run --profile rush "query"`.
 - `web-search`: OpenAI via Codex by default (`kodelet codex login`); use the [extension-config skill](./skills/extension-config/SKILL.md) to switch providers or models.

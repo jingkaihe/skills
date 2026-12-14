@@ -13,8 +13,6 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import os
-import platform
-import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -25,87 +23,81 @@ from google.genai import types
 from kodelet_sdk import BaseModel, Extension, Field, ToolContext, ToolExecutionResult
 
 
-DESCRIPTION = """Extract specific information from a local file, including PDFs, images, audio, video, and documents.
+DESCRIPTION = """Analyze a local image, PDF, audio, video, or Office file with Gemini and return findings for the objective.
 
-Use this tool when you need analysis or summarization rather than the literal file contents. Always provide a clear objective describing what you want to learn. Pass reference files when you want a comparison.
-
-Good fit: interpreted analysis of media or documents, targeted extraction, visual description, comparison.
-Bad fit: source code or plain text when you need exact contents, simple file reading, or files you plan to edit afterward.
+Use it to read screenshots, extract data from documents, transcribe or summarize recordings, locate moments in videos, or compare files via referenceFiles. Read source code and plain text directly instead.
 """
-DEFAULT_MODEL = "gemini-3-flash-preview"
+DEFAULT_MODEL = "gemini-4-hydrogen"
+# Low matched high on accuracy in evals, with about half the latency.
+THINKING_LEVEL = "low"
 MAX_TEXT_CHARS = 100_000
 MAX_OUTPUT_TOKENS = 65_535
 
-INLINE_VIDEO_MIME_TYPES = {
-    "video/mp4",
-    "video/mpeg",
-    "video/mov",
-    "video/avi",
-    "video/x-flv",
-    "video/mpg",
-    "video/webm",
-    "video/wmv",
-    "video/3gpp",
+DOCUMENT_MIME_TYPES = {
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
 }
-INLINE_AUDIO_MIME_TYPES = {
-    "audio/aac",
-    "audio/flac",
-    "audio/mp3",
-    "audio/m4a",
-    "audio/mpeg",
-    "audio/mpga",
-    "audio/mp4",
-    "audio/opus",
-    "audio/pcm",
-    "audio/wav",
-    "audio/webm",
-}
+# Pin media types so detection does not depend on the host's mime.types.
 EXTENSION_TO_MIME = {
     ".3gp": "video/3gpp",
     ".aac": "audio/aac",
+    ".aiff": "audio/aiff",
     ".avi": "video/avi",
     ".flac": "audio/flac",
     ".flv": "video/x-flv",
     ".m4a": "audio/m4a",
+    ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska",
     ".mov": "video/mov",
     ".mp3": "audio/mpeg",
     ".mp4": "video/mp4",
     ".mpeg": "video/mpeg",
     ".mpg": "video/mpg",
+    ".oga": "audio/ogg",
+    ".ogg": "audio/ogg",
     ".opus": "audio/opus",
     ".pdf": "application/pdf",
     ".wav": "audio/wav",
     ".webm": "video/webm",
     ".wmv": "video/wmv",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
 }
-SYSTEM_PROMPT = """Analyze the provided file for a software engineer.
+MIME_ALIASES = {"video/quicktime": "video/mov", "audio/x-wav": "audio/wav"}
+SYSTEM_PROMPT = """You analyze files for a coding agent that cannot see them. Answer only the objective, as briefly as completeness allows.
 
-- Be concise, direct, and accurate.
-- Focus only on the stated objective; do not add tangential information.
-- No preamble, flattery, or unnecessary summary.
-- When analyzing images, describe only what is visible; do not guess.
-- When analyzing code, reference specific symbols or line-level details when useful.
-- When analyzing documents, extract only the requested information.
-- When reference files are provided, compare them systematically and call out concrete differences and similarities.
-- Use GitHub-flavored Markdown when helpful, including code fences for code snippets.
+- Report only what the file contains. If something is missing, unreadable, or uncertain, say so instead of guessing.
+- Keep text, numbers, and identifiers exact.
+- Cite locations: page for documents, mm:ss for audio and video.
+- With reference files, compare them with the main file and list concrete differences.
+- Use GitHub-flavored Markdown.
 """
 
-ext = Extension(name="look-at", version="0.1.0")
+ext = Extension(name="look-at", version="0.2.0")
 
 
 class LookAtInput(BaseModel):
-    path: str = Field(description="Absolute path to the file to analyze.")
+    path: str = Field(description="Absolute path to the file.")
     objective: str = Field(
         min_length=1,
-        description="Natural-language description of the analysis goal (e.g., summarize, extract data, describe image).",
+        description="What to find or extract, e.g. 'list each error message with its timestamp'.",
     )
     context: str = Field(
         min_length=1,
-        description="The broader goal and context for the analysis. Include relevant background information about what you are trying to achieve and why this analysis is needed.",
+        description="Why you need it and any background that helps interpret the file.",
     )
     referenceFiles: list[str] = Field(
         default_factory=list,
-        description="Optional list of absolute paths to reference files for comparison (e.g., to compare two screenshots or documents).",
+        description="Absolute paths of files to compare against.",
     )
 
 
@@ -122,10 +114,8 @@ def normalize_local_path(raw_path: str, cwd: str) -> Path:
 
     path = Path(os.path.expanduser(str(path)))
     if not path.is_absolute():
-        path = (Path(cwd) / path).resolve()
-    else:
-        path = path.resolve()
-    return path
+        path = Path(cwd) / path
+    return path.resolve()
 
 
 def ensure_regular_file(path: Path) -> Path:
@@ -136,84 +126,27 @@ def ensure_regular_file(path: Path) -> Path:
     return path
 
 
-def language_tag_for_path(path: Path) -> str:
-    suffix = path.suffix.lower().lstrip(".")
-    if not suffix:
-        return "text"
-    if suffix in {"csv", "tsv"}:
-        return suffix
-    return suffix
+def guess_mime_type(path: Path, data: bytes) -> str:
+    mime = EXTENSION_TO_MIME.get(path.suffix.lower())
+    if not mime:
+        kind = filetype.guess(data)
+        mime = kind.mime if kind else mimetypes.guess_type(path.name)[0]
+    mime = mime or "text/plain"
+    return MIME_ALIASES.get(mime, mime)
+
+
+def is_inline_mime_type(mime_type: str) -> bool:
+    if mime_type == "image/svg+xml":
+        return False
+    return mime_type.split("/")[0] in {"image", "audio", "video"} or mime_type in DOCUMENT_MIME_TYPES
 
 
 def format_text_payload(path: Path, text: str, label: str) -> str:
     body = text[:MAX_TEXT_CHARS]
     if len(text) > MAX_TEXT_CHARS:
         body += "\n\n[Truncated]"
-    return f"{label}: {path}\n```{language_tag_for_path(path)}\n{body}\n```"
-
-
-def normalize_mime_type(path: Path, detected_mime: str | None) -> str:
-    suffix_mime = EXTENSION_TO_MIME.get(path.suffix.lower())
-    if suffix_mime:
-        return suffix_mime
-    if detected_mime:
-        if detected_mime == "video/quicktime":
-            return "video/mov"
-        if detected_mime == "audio/x-wav":
-            return "audio/wav"
-        return detected_mime
-    guessed_mime, _ = mimetypes.guess_type(path.name)
-    if guessed_mime == "video/quicktime":
-        return "video/mov"
-    if guessed_mime == "audio/x-wav":
-        return "audio/wav"
-    return guessed_mime or "text/plain"
-
-
-def guess_mime_type(path: Path, data: bytes) -> str:
-    kind = filetype.guess(data)
-    return normalize_mime_type(path, kind.mime if kind else None)
-
-
-def is_inline_mime_type(mime_type: str) -> bool:
-    return (
-        mime_type.startswith("image/")
-        or mime_type == "application/pdf"
-        or mime_type in INLINE_VIDEO_MIME_TYPES
-        or mime_type in INLINE_AUDIO_MIME_TYPES
-    )
-
-
-def build_environment_context(cwd: str) -> str:
-    lines: list[str] = []
-    os_name = platform.system().strip()
-    os_version = platform.release().strip()
-    if os_name:
-        if os_version:
-            lines.append(f"Operating system: {os_name} ({os_version})")
-        else:
-            lines.append(f"Operating system: {os_name}")
-
-    if cwd:
-        lines.append(f"Working directory: {cwd}")
-
-    try:
-        repo_url = subprocess.run(
-            ["git", "config", "--get", "remote.origin.url"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        ).stdout.strip()
-        if repo_url:
-            lines.append(f"Repository: {repo_url}")
-    except Exception:
-        pass
-
-    if not lines:
-        return ""
-    return "\n# Environment\n\n" + "\n".join(lines) + "\n"
+    language = path.suffix.lower().lstrip(".") or "text"
+    return f"{label}: {path}\n```{language}\n{body}\n```"
 
 
 def build_client() -> genai.Client:
@@ -235,7 +168,10 @@ def build_parts(
         data = path.read_bytes()
         mime_type = guess_mime_type(path, data)
         if is_inline_mime_type(mime_type):
+            parts.append(types.Part.from_text(text=f"{label}: {path.name}"))
             parts.append(types.Part.from_bytes(data=data, mime_type=mime_type))
+        elif b"\x00" in data[:8192]:
+            raise ValueError(f"Unsupported binary file type ({mime_type}): {path}")
         else:
             parts.append(
                 types.Part.from_text(
@@ -248,11 +184,7 @@ def build_parts(
     for reference_file in reference_files:
         append_file(reference_file, "Reference file")
 
-    parts.append(
-        types.Part.from_text(
-            text=f"{context}\n\nAnalyze this file with the following objective:\n\n{objective}"
-        )
-    )
+    parts.append(types.Part.from_text(text=f"Context: {context}\n\nObjective: {objective}"))
     return parts
 
 
@@ -273,16 +205,16 @@ def extract_response_text(response: Any) -> str:
 
 
 def analyze_file(
-    main_path: Path, objective: str, context: str, reference_files: list[Path], cwd: str
+    main_path: Path, objective: str, context: str, reference_files: list[Path]
 ) -> str:
     client = build_client()
     contents = [
         types.Content(role="user", parts=build_parts(main_path, objective, context, reference_files))
     ]
     config = types.GenerateContentConfig(
-        systemInstruction=SYSTEM_PROMPT + build_environment_context(cwd),
-        maxOutputTokens=MAX_OUTPUT_TOKENS,
-        temperature=1,
+        system_instruction=SYSTEM_PROMPT,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=types.ThinkingConfig(thinking_level=THINKING_LEVEL),
     )
     response = client.models.generate_content(
         model=DEFAULT_MODEL,
@@ -299,8 +231,8 @@ def analyze_file(
     "look_at",
     description=DESCRIPTION,
     input_schema=LookAtInput,
-    output_schema={"type": "string", "description": "Findings relevant to the requested objective."},
-    short="Extract targeted information from local documents, images, audio, or video.",
+    output_schema={"type": "string", "description": "Findings for the objective."},
+    short="Analyze local images, PDFs, audio, video, or Office files.",
     timeout_in_sec=0,
 )
 async def look_at(input: LookAtInput, ctx: ToolContext) -> ToolExecutionResult:
@@ -322,7 +254,6 @@ async def look_at(input: LookAtInput, ctx: ToolContext) -> ToolExecutionResult:
             objective,
             context,
             reference_files,
-            ctx.cwd,
         )
         return {"content": result, "structuredContent": result}
     except Exception as exc:
